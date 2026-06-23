@@ -168,3 +168,20 @@ assert.deepEqual(fileConfig.allowedHosts, [
   "::1",
   "devspace.example.com",
 ]);
+
+// Additional VPS config parsing tests
+const vpsDir = mkdtempSync(join(tmpdir(), "devspace-vps-parsing-"));
+writeFileSync(join(vpsDir, "config.json"), JSON.stringify({
+  allowedRoots: [process.cwd()],
+  publicBaseUrl: "https://ex.com",
+  vpsTargets: {
+    p: { host: "h", user: "u", port: 2222, strictHostKeyChecking: "accept-new", workingDirectory: "/w" }
+  }
+}));
+writeFileSync(join(vpsDir, "auth.json"), JSON.stringify({ ownerToken: "persisted-owner-token-long-enough" }));
+const c = loadConfig({ DEVSPACE_CONFIG_DIR: vpsDir });
+assert.equal(c.vpsTargets.p.port, 2222);
+assert.equal(c.vpsTargets.p.strictHostKeyChecking, "accept-new");
+assert.equal(c.vpsTargets.p.workingDirectory, "/w");
+
+console.log("vps config parsing test added");

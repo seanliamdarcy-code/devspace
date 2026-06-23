@@ -12,6 +12,7 @@ import {
   writeDevspaceAuth,
   writeDevspaceConfig,
   type DevspaceUserConfig,
+  type DevspaceVpsTargetConfig,
 } from "./user-config.js";
 import { expandHomePath } from "./roots.js";
 
@@ -23,6 +24,10 @@ async function main(argv: string[]): Promise<void> {
   assertSupportedNode();
 
   const [rawCommand, ...args] = argv;
+  if (rawCommand === "vps") {
+    await runVpsCommand(args);
+    return;
+  }
   const command = normalizeCommand(rawCommand);
 
   switch (command) {
@@ -252,6 +257,99 @@ function runConfigCommand(args: string[]): void {
   console.log(`Updated ${files.configPath}`);
 }
 
+async function runVpsCommand(args: string[]): Promise<void> {
+  const [sub, name, ...rest] = args;
+  const files = loadDevspaceFiles();
+  const currentTargets = files.config.vpsTargets ?? {};
+
+  if (!sub || sub === "list") {
+    const names = Object.keys(currentTargets).sort();
+    if (names.length === 0) {
+      console.log("No VPS targets configured.");
+      console.log("Add one with: devspace vps add <name>");
+      return;
+    }
+    for (const n of names) {
+      const t = currentTargets[n];
+      const port = t.port ?? 22;
+      console.log(`${n}: ${t.user}@${t.host}:${port}`);
+      if (t.identityFile) console.log(`  identityFile: ${t.identityFile}`);
+      if (t.workingDirectory) console.log(`  workingDirectory: ${t.workingDirectory}`);
+      if (t.strictHostKeyChecking && t.strictHostKeyChecking !== "yes") console.log(`  strictHostKeyChecking: ${t.strictHostKeyChecking}`);
+    }
+    return;
+  }
+
+  if (sub === "remove") {
+    if (!name) throw new Error("Usage: devspace vps remove <name>");
+    if (!currentTargets[name]) {
+      console.log(`VPS target not found: ${name}`);
+      return;
+    }
+    const { [name]: _, ...remaining } = currentTargets;
+    writeDevspaceConfig({
+      ...files.config,
+      vpsTargets: Object.keys(remaining).length ? remaining : undefined,
+    });
+    console.log(`Removed VPS target: ${name}`);
+    return;
+  }
+
+  if (sub === "add") {
+    if (!name) throw new Error("Usage: devspace vps add <name>");
+    if (!/^[a-z][a-z0-9-]*$/i.test(name)) {
+      throw new Error("VPS target name must start with letter and use [a-z0-9-].");
+    }
+    if (currentTargets[name]) {
+      prompts.log.warn(`Target ${name} exists and will be overwritten.`);
+    }
+    if (!input.isTTY || !output.isTTY) {
+      throw new Error("vps add requires interactive terminal.");
+    }
+
+    try {
+      prompts.intro(`Add VPS target ${name}`);
+
+      const host = (await textPrompt({ message: "Host", defaultValue: "", validate: v => v?.trim() ? undefined : "required" })).trim();
+      const user = (await textPrompt({ message: "SSH user", defaultValue: "root", placeholder: "root" })).trim();
+
+      const portStr = await textPrompt({ message: "Port", defaultValue: "22", validate: v => {
+        const p = Number(v||22); return (Number.isInteger(p) && p>0 && p<65536) ? undefined : "invalid port";
+      }});
+      const port = Number(portStr);
+
+      const idRaw = (await textPrompt({ message: "Identity file (optional)", defaultValue: "" })).trim();
+      const identityFile = idRaw || undefined;
+
+      const strictRaw = (await textPrompt({ message: "strictHostKeyChecking (yes/accept-new/no)", defaultValue: "yes" })).trim().toLowerCase();
+      const strictHostKeyChecking = (["yes","accept-new","no"].includes(strictRaw) ? strictRaw : "yes") as "yes"|"accept-new"|"no";
+
+      const wdRaw = (await textPrompt({ message: "Default workingDirectory (optional)", defaultValue: "" })).trim();
+      const workingDirectory = wdRaw || undefined;
+
+      const entry: DevspaceVpsTargetConfig = {
+        host, user,
+        ...(port === 22 ? {} : {port}),
+        identityFile,
+        ...(strictHostKeyChecking === "yes" ? {} : {strictHostKeyChecking}),
+        workingDirectory,
+      };
+
+      writeDevspaceConfig({ ...files.config, vpsTargets: { ...currentTargets, [name]: entry } });
+
+      prompts.outro(`Added ${name}. Edit ~/.devspace/config.json for further changes.`);
+    } catch (e: any) {
+      if (e instanceof SetupCancelledError || (e && e.name === 'SetupCancelledError')) {
+        prompts.cancel("cancelled"); return;
+      }
+      throw e;
+    }
+    return;
+  }
+
+  throw new Error(`Unknown vps sub: ${sub}. Use list, add <name>, remove <name>`);
+}
+
 function printHelp(): void {
   console.log(
     [
@@ -264,6 +362,9 @@ function printHelp(): void {
       "  devspace doctor          Show config, runtime, and native dependency status",
       "  devspace config get      Print persisted config",
       "  devspace config set publicBaseUrl <url|null>",
+      "  devspace vps list        List configured VPS targets",
+      "  devspace vps add <name>  Interactively add VPS target (host, user, port, identity, strict, wd)",
+      "  devspace vps remove <name>  Remove a VPS target",
       "",
       "For temporary tunnels:",
       "  DEVSPACE_PUBLIC_BASE_URL=https://example.trycloudflare.com devspace serve",

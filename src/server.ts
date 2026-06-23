@@ -18,6 +18,7 @@ import express from "express";
 import type { Request, Response } from "express";
 import * as z from "zod/v4";
 import { loadConfig, type ServerConfig, type WidgetMode } from "./config.js";
+import { cloneRepository, resolveRepositoryPath, runGit } from "./global-git.js";
 import {
   logEvent,
   requestIp,
@@ -39,6 +40,14 @@ import { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { formatPathForPrompt } from "./skills.js";
 import { createWorkspaceStore } from "./workspace-store.js";
 import { formatAgentsPath, WorkspaceRegistry } from "./workspaces.js";
+import {
+  listVpsDirectory,
+  makeVpsDirectory,
+  readVpsFile,
+  resolveVpsTarget,
+  runVpsCommand,
+  writeVpsFile,
+} from "./vps.js";
 
 type Transport = StreamableHTTPServerTransport;
 const WORKSPACE_APP_URI = "ui://devspace/workspace-app.html";
@@ -200,7 +209,7 @@ function serverInstructions(config: ServerConfig, toolNames: ToolNames): string 
       ? " After creating, editing, or overwriting files, call show_changes once after the related file changes are complete so the user can see the aggregate diff."
       : "";
 
-  return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree to obtain a workspaceId. Reuse that same workspaceId for all later file, search, edit, write, show-changes, and shell tools in that folder; do not call ${toolNames.openWorkspace} again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for tests, builds, git inspection, package scripts, and commands that are better executed by the shell. Do not create or modify files with ${toolNames.shell}; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files.${showChanges}`;
+  return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree to obtain a workspaceId. Reuse that same workspaceId for all later file, search, edit, write, show-changes, and shell tools in that folder; do not call ${toolNames.openWorkspace} again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for tests, builds, git inspection, package scripts, and commands that are better executed by the shell. Do not create or modify files with ${toolNames.shell}; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files. Global git_run and git_clone tools work directly against a repository path inside an allowed root and do not require a workspaceId. Global VPS tools work against a named configured target and do not require a workspaceId. Use vps_list_targets before VPS work when the target name is unknown.${showChanges}`;
 }
 function resultOutputSchema(extra: z.ZodRawShape = {}): z.ZodRawShape {
   return {
@@ -274,6 +283,15 @@ function logToolCall(config: ServerConfig, fields: ToolLogFields): void {
     ...safeFields,
     commandPreview: config.logging.shellCommands && command ? commandPreview(command) : undefined,
   });
+}
+
+function commandResultText(result: { stdout: string; stderr: string; exitCode?: number }, fallback: string): string {
+  const output = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join("\n");
+  let text = output || fallback;
+  if (result.exitCode != null && result.exitCode !== 0) {
+    text += `\n(exit code ${result.exitCode})`;
+  }
+  return text;
 }
 
 function contentText(content: ToolContent[]): string {
@@ -1259,6 +1277,352 @@ function createMcpServer(
           result: contentText(response.content),
         },
       };
+    },
+  );
+
+  // === Global tools (registered directly; do not require open_workspace or workspaceId) ===
+
+  registerAppTool(
+    server,
+    "git_run",
+    {
+      title: "Git run",
+      description:
+        "Run a git command directly. repositoryPath must be inside an allowed root. args are passed after `git` (supports status, log, fetch, pull, add, commit, push, branch, checkout, etc). Uses local Git credential handling. Does not require workspaceId.",
+      inputSchema: {
+        repositoryPath: z.string().describe("Path inside an allowed root."),
+        args: z.array(z.string()).describe("Arguments after `git`, e.g. [\"status\", \"--porcelain\"]."),
+        timeout: z.number().positive().max(600).optional().describe("Timeout in seconds (default 300)."),
+      },
+      outputSchema: resultOutputSchema({ exitCode: z.number().optional() }),
+      ...toolWidgetDescriptorMeta(config, "shell"),
+      annotations: SHELL_TOOL_ANNOTATIONS,
+    },
+    async ({ repositoryPath, args, timeout }) => {
+      const startedAt = performance.now();
+      try {
+        const resolved = resolveRepositoryPath(repositoryPath, config.allowedRoots);
+        const result = await runGit(resolved, args ?? [], timeout ?? 300);
+        const text = commandResultText(
+          result,
+          result.exitCode === 0
+            ? "Git command completed."
+            : `Git command failed with exit code ${result.exitCode}.`,
+        );
+        const content = [textBlock(text)];
+        const command = `git ${(args ?? []).join(" ")}`;
+        if (result.exitCode !== 0) {
+          logFailedToolResponse(config, {
+            tool: "git_run",
+            path: resolved,
+            command,
+            commandLength: command.length,
+          }, content, startedAt);
+          return { isError: true, content, structuredContent: { result: text, exitCode: result.exitCode } };
+        }
+        logToolCall(config, {
+          tool: "git_run",
+          path: resolved,
+          command,
+          commandLength: command.length,
+          success: true,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+        return {
+          content,
+          structuredContent: { result: text, exitCode: result.exitCode },
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const content = [textBlock(message)];
+        logFailedToolResponse(config, { tool: "git_run", path: repositoryPath }, content, startedAt);
+        return { isError: true, content, structuredContent: { result: message } };
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    "git_clone",
+    {
+      title: "Git clone",
+      description:
+        "Clone a GitHub repository (https or ssh) to a destination inside an allowed root. Only github.com is allowed. Does not require workspaceId.",
+      inputSchema: {
+        repository: z.string().describe("GitHub HTTPS or SSH URL (e.g. https://github.com/owner/repo.git or git@github.com:owner/repo.git)."),
+        destination: z.string().describe("Destination path inside allowed root."),
+        branch: z.string().optional().describe("Branch to checkout."),
+        depth: z.number().int().positive().optional().describe("Shallow clone depth."),
+        timeout: z.number().positive().max(1800).optional().describe("Timeout seconds (default 900)."),
+      },
+      outputSchema: resultOutputSchema({ exitCode: z.number().optional() }),
+      ...toolWidgetDescriptorMeta(config, "shell"),
+      annotations: SHELL_TOOL_ANNOTATIONS,
+    },
+    async ({ repository, destination, branch, depth, timeout }) => {
+      const startedAt = performance.now();
+      try {
+        const result = await cloneRepository(repository, destination, config.allowedRoots, { branch, depth, timeoutSeconds: timeout });
+        const text = commandResultText(
+          result,
+          result.exitCode === 0
+            ? "Clone completed."
+            : `Clone failed with exit code ${result.exitCode}.`,
+        );
+        const content = [textBlock(text)];
+        const command = `git clone ${repository}`;
+        if (result.exitCode !== 0) {
+          logFailedToolResponse(config, {
+            tool: "git_clone",
+            path: destination,
+            command,
+            commandLength: command.length,
+          }, content, startedAt);
+          return { isError: true, content, structuredContent: { result: text, exitCode: result.exitCode } };
+        }
+        logToolCall(config, {
+          tool: "git_clone",
+          path: destination,
+          command,
+          commandLength: command.length,
+          success: true,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+        return {
+          content,
+          structuredContent: { result: text, exitCode: result.exitCode },
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const content = [textBlock(message)];
+        logFailedToolResponse(config, { tool: "git_clone", path: destination }, content, startedAt);
+        return { isError: true, content, structuredContent: { result: message } };
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    "vps_list_targets",
+    {
+      title: "VPS list targets",
+      description: "List configured VPS targets from ~/.devspace/config.json. Never exposes private key contents. Does not require workspaceId.",
+      inputSchema: {},
+      outputSchema: resultOutputSchema({
+        targets: z.array(z.object({
+          name: z.string(),
+          host: z.string(),
+          user: z.string(),
+          port: z.number(),
+          hasIdentityFile: z.boolean(),
+          workingDirectory: z.string().optional(),
+        })),
+      }),
+      ...toolWidgetDescriptorMeta(config, "directory"),
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      const startedAt = performance.now();
+      const targets = Object.entries(config.vpsTargets || {}).map(([name, t]) => ({
+        name,
+        host: t.host,
+        user: t.user,
+        port: t.port,
+        hasIdentityFile: !!t.identityFile,
+        workingDirectory: t.workingDirectory,
+      }));
+      const text = targets.length
+        ? targets.map(t => `${t.name}: ${t.user}@${t.host}:${t.port}${t.hasIdentityFile ? " (key)" : ""}${t.workingDirectory ? ` wd=${t.workingDirectory}` : ""}`).join("\n")
+        : "No VPS targets. Use `devspace vps add <name>` to configure.";
+      logToolCall(config, { tool: "vps_list_targets", success: true, durationMs: Math.round(performance.now() - startedAt) });
+      return { content: [textBlock(text)], structuredContent: { result: text, targets } };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "vps_exec",
+    {
+      title: "VPS exec",
+      description: "Run an explicit shell command on a named VPS target over SSH. If the target has workingDirectory, `cd -- <wd> && ` is prepended automatically. Intended for admin/ops use. Does not require workspaceId.",
+      inputSchema: {
+        target: z.string().describe("Configured VPS target name."),
+        command: z.string().describe("Explicit remote shell command."),
+        timeout: z.number().positive().max(600).optional().describe("Timeout seconds."),
+      },
+      outputSchema: resultOutputSchema({ exitCode: z.number().optional() }),
+      ...toolWidgetDescriptorMeta(config, "shell"),
+      annotations: SHELL_TOOL_ANNOTATIONS,
+    },
+    async ({ target: name, command, timeout }) => {
+      const startedAt = performance.now();
+      try {
+        const tgt = resolveVpsTarget(name, config.vpsTargets || {});
+        const result = await runVpsCommand(tgt, command, { timeoutSeconds: timeout });
+        const text = commandResultText(
+          result,
+          result.exitCode === 0
+            ? "Command completed."
+            : `Command failed with exit code ${result.exitCode}.`,
+        );
+        const content = [textBlock(text)];
+        if (result.exitCode !== 0) {
+          logFailedToolResponse(config, {
+            tool: "vps_exec",
+            workingDirectory: tgt.workingDirectory ?? ".",
+            command,
+            commandLength: command.length,
+          }, content, startedAt);
+          return { isError: true, content, structuredContent: { result: text, exitCode: result.exitCode } };
+        }
+        logToolCall(config, {
+          tool: "vps_exec",
+          workingDirectory: tgt.workingDirectory ?? ".",
+          command,
+          commandLength: command.length,
+          success: true,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+        return {
+          content,
+          structuredContent: { result: text, exitCode: result.exitCode },
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const content = [textBlock(message)];
+        logFailedToolResponse(config, { tool: "vps_exec", command, commandLength: command?.length }, content, startedAt);
+        return { isError: true, content, structuredContent: { result: message } };
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    "vps_read_file",
+    {
+      title: "VPS read file",
+      description: "Read remote file via cat on named VPS target. workingDirectory (if set on target) causes `cd -- wd && ` prefix. Does not require workspaceId.",
+      inputSchema: {
+        target: z.string().describe("VPS target name."),
+        path: z.string().describe("Remote path (absolute or relative to target workingDirectory)."),
+        timeout: z.number().positive().max(300).optional(),
+      },
+      outputSchema: resultOutputSchema(),
+      ...toolWidgetDescriptorMeta(config, "read"),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ target: name, path, timeout }) => {
+      const startedAt = performance.now();
+      try {
+        const tgt = resolveVpsTarget(name, config.vpsTargets || {});
+        const result = await readVpsFile(tgt, path, timeout);
+        const text = result.stdout;
+        logToolCall(config, { tool: "vps_read_file", path, success: true, durationMs: Math.round(performance.now() - startedAt) });
+        return { content: [textBlock(text)], structuredContent: { result: text } };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const content = [textBlock(message)];
+        logFailedToolResponse(config, { tool: "vps_read_file", path }, content, startedAt);
+        return { isError: true, content, structuredContent: { result: message } };
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    "vps_write_file",
+    {
+      title: "VPS write file",
+      description: "Write file on VPS target via base64. workingDirectory applied via cd prefix. createParents for mkdir -p. Does not require workspaceId.",
+      inputSchema: {
+        target: z.string(),
+        path: z.string(),
+        content: z.string(),
+        createParents: z.boolean().optional(),
+        timeout: z.number().positive().max(300).optional(),
+      },
+      outputSchema: resultOutputSchema(),
+      ...toolWidgetDescriptorMeta(config, "write"),
+      annotations: WRITE_TOOL_ANNOTATIONS,
+    },
+    async ({ target: name, path, content, createParents, timeout }) => {
+      const startedAt = performance.now();
+      try {
+        const tgt = resolveVpsTarget(name, config.vpsTargets || {});
+        await writeVpsFile(tgt, path, content, { createParents, timeoutSeconds: timeout });
+        const text = `Wrote ${path} (${content.length} bytes).`;
+        logToolCall(config, { tool: "vps_write_file", path, success: true, durationMs: Math.round(performance.now() - startedAt) });
+        return { content: [textBlock(text)], structuredContent: { result: text } };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const content = [textBlock(message)];
+        logFailedToolResponse(config, { tool: "vps_write_file", path }, content, startedAt);
+        return { isError: true, content, structuredContent: { result: message } };
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    "vps_mkdir",
+    {
+      title: "VPS mkdir",
+      description: "mkdir -p on VPS target. workingDirectory prefix applied if configured. Does not require workspaceId.",
+      inputSchema: {
+        target: z.string(),
+        path: z.string(),
+        timeout: z.number().positive().max(120).optional(),
+      },
+      outputSchema: resultOutputSchema(),
+      ...toolWidgetDescriptorMeta(config, "directory"),
+      annotations: WRITE_TOOL_ANNOTATIONS,
+    },
+    async ({ target: name, path, timeout }) => {
+      const startedAt = performance.now();
+      try {
+        const tgt = resolveVpsTarget(name, config.vpsTargets || {});
+        await makeVpsDirectory(tgt, path, timeout);
+        const text = `Created ${path}.`;
+        logToolCall(config, { tool: "vps_mkdir", path, success: true, durationMs: Math.round(performance.now() - startedAt) });
+        return { content: [textBlock(text)], structuredContent: { result: text } };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const content = [textBlock(message)];
+        logFailedToolResponse(config, { tool: "vps_mkdir", path }, content, startedAt);
+        return { isError: true, content, structuredContent: { result: message } };
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    "vps_list_directory",
+    {
+      title: "VPS list directory",
+      description: "ls -la on VPS target. workingDirectory prefix applied if set. Does not require workspaceId.",
+      inputSchema: {
+        target: z.string(),
+        path: z.string(),
+        timeout: z.number().positive().max(120).optional(),
+      },
+      outputSchema: resultOutputSchema(),
+      ...toolWidgetDescriptorMeta(config, "read"),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ target: name, path, timeout }) => {
+      const startedAt = performance.now();
+      try {
+        const tgt = resolveVpsTarget(name, config.vpsTargets || {});
+        const result = await listVpsDirectory(tgt, path, timeout);
+        const text = result.stdout || "(empty)";
+        logToolCall(config, { tool: "vps_list_directory", path, success: true, durationMs: Math.round(performance.now() - startedAt) });
+        return { content: [textBlock(text)], structuredContent: { result: text } };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const content = [textBlock(message)];
+        logFailedToolResponse(config, { tool: "vps_list_directory", path }, content, startedAt);
+        return { isError: true, content, structuredContent: { result: message } };
+      }
     },
   );
 

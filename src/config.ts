@@ -3,7 +3,8 @@ import { join, resolve } from "node:path";
 import { expandHomePath } from "./roots.js";
 import type { LoggingConfig, LogFormat, LogLevel } from "./logger.js";
 import type { OAuthConfig } from "./oauth-provider.js";
-import { loadDevspaceFiles } from "./user-config.js";
+import { loadDevspaceFiles, type DevspaceVpsTargetConfig } from "./user-config.js";
+import type { VpsTarget } from "./vps.js";
 
 export type ToolNamingMode = "legacy" | "short";
 export type WidgetMode = "off" | "changes" | "full";
@@ -25,6 +26,7 @@ export interface ServerConfig {
   skillsEnabled: boolean;
   skillPaths: string[];
   agentDir: string;
+  vpsTargets: Record<string, VpsTarget>;
   logging: LoggingConfig;
 }
 
@@ -111,6 +113,46 @@ function parsePathList(value: string | undefined): string[] {
       .filter(Boolean)
       .map((entry) => resolve(expandHomePath(entry))) ?? []
   );
+}
+
+function parseVpsTargets(
+  configuredTargets: Record<string, DevspaceVpsTargetConfig> | undefined,
+): Record<string, VpsTarget> {
+  const targets: Record<string, VpsTarget> = {};
+
+  for (const [name, value] of Object.entries(configuredTargets ?? {})) {
+    if (!/^[a-z][a-z0-9-]*$/i.test(name)) {
+      throw new Error(`Invalid VPS target name: ${name}`);
+    }
+
+    const host = value.host?.trim();
+    const user = value.user?.trim();
+    if (!host || /\s/.test(host)) throw new Error(`VPS target ${name} needs a valid host.`);
+    if (!user || /\s/.test(user)) throw new Error(`VPS target ${name} needs a valid user.`);
+
+    const port = value.port ?? 22;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`VPS target ${name} has an invalid port.`);
+    }
+
+    const strictHostKeyChecking = value.strictHostKeyChecking ?? "yes";
+    if (!["yes", "accept-new", "no"].includes(strictHostKeyChecking)) {
+      throw new Error(`VPS target ${name} has an invalid strictHostKeyChecking value.`);
+    }
+
+    targets[name] = {
+      host,
+      user,
+      port,
+      identityFile: value.identityFile?.trim()
+        ? resolve(expandHomePath(value.identityFile.trim()))
+        : undefined,
+      strictHostKeyChecking,
+      workingDirectory: value.workingDirectory?.trim() || undefined,
+    };
+  }
+
+  return targets;
 }
 
 function parseStringList(value: string | undefined, fallback: string[]): string[] {
@@ -235,6 +277,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     skillsEnabled: env.DEVSPACE_SKILLS === undefined ? true : parseBoolean(env.DEVSPACE_SKILLS),
     skillPaths: parsePathList(env.DEVSPACE_SKILL_PATHS),
     agentDir: resolve(expandHomePath(env.DEVSPACE_AGENT_DIR ?? files.config.agentDir ?? defaultAgentDir())),
+    vpsTargets: parseVpsTargets(files.config.vpsTargets),
     logging: parseLoggingConfig(env),
   };
 }

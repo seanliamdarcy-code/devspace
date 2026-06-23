@@ -133,6 +133,22 @@ DevSpace gives ChatGPT tools to:
 - discover local agent skills from your skill folders
 - show tool cards and optional change summaries in ChatGPT Apps-compatible hosts
 
+## Global Git and VPS services
+
+Global tools (no `open_workspace` needed):
+
+- `git_run(repositoryPath, args)` / `git_clone` (github.com URLs only, paths constrained to allowedRoots)
+- `vps_list_targets`, `vps_exec(target, command)`, `vps_read_file` / `vps_write_file` / `vps_mkdir` / `vps_list_directory`
+
+VPS targets stored in `~/.devspace/config.json` under `vpsTargets`. Target `workingDirectory` is applied as `cd -- <dir> && ...` on all remote commands.
+
+CLI:
+```
+devspace vps list
+devspace vps add mysrv
+devspace vps remove mysrv
+```
+
 ## Mental Model
 
 DevSpace is remote access to selected local folders.

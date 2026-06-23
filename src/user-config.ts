@@ -9,6 +9,15 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { expandHomePath } from "./roots.js";
 
+export interface DevspaceVpsTargetConfig {
+  host: string;
+  user: string;
+  port?: number;
+  identityFile?: string;
+  strictHostKeyChecking?: "yes" | "accept-new" | "no";
+  workingDirectory?: string;
+}
+
 export interface DevspaceUserConfig {
   host?: string;
   port?: number;
@@ -18,6 +27,7 @@ export interface DevspaceUserConfig {
   stateDir?: string;
   worktreeRoot?: string;
   agentDir?: string;
+  vpsTargets?: Record<string, DevspaceVpsTargetConfig>;
 }
 
 export interface DevspaceAuthConfig {
